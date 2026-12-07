@@ -433,8 +433,10 @@ def run(stop_event=None, interval=HEARTBEAT_INTERVAL, check_interval=CHECK_INTER
     try:
         resource_module = load_resource_module(model)
     except ImportError:
-        log.exception("Resource module for %r is missing", model)
-        resource_module = None
+        # Never send a report full of zeros: stop and tell what is missing.
+        log.exception("Resource module for %r cannot be loaded "
+                      "(run: pip install -r requirements.txt)", model)
+        raise SystemExit(1)
     if resource_module is None:
         log.warning("Unsupported device model %r: CPU/GPU/NPU data will be 0", model)
 

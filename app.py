@@ -14,11 +14,20 @@ Options:
 """
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
 
-import device_info_send
+# `sudo python3 app.py` uses the system Python, not the venv. If a venv sits
+# next to this file, restart with its interpreter so the packages are found.
+_BASE = os.path.dirname(os.path.abspath(__file__))
+_VENV_PYTHON = os.path.join(_BASE, "venv", "bin", "python")
+if (os.path.exists(_VENV_PYTHON)
+        and os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(_BASE, "venv"))):
+    os.execv(_VENV_PYTHON, [_VENV_PYTHON] + sys.argv)
+
+import device_info_send  # noqa: E402
 
 
 def parse_args():

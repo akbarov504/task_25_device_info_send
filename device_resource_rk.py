@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Resource usage (CPU, RAM, disk, temperature, GPU, NPU) for Rockchip boards."""
 import glob
+import logging
 import os
 import re
 import time
@@ -9,7 +10,9 @@ import psutil
 
 from storage_info import get_storage
 
-NPU_PATH = "/sys/kernel/debug/rknpu/load"  # needs root (debugfs)
+log = logging.getLogger(__name__)
+
+NPU_PATH ="/sys/kernel/debug/rknpu/load"  # needs root (debugfs)
 GPU_PATHS = ["/sys/class/devfreq/fb000000.gpu/load"]
 GPU_GLOB = "/sys/class/devfreq/*.gpu/load"
 THERMAL_DIR = "/sys/class/thermal"
@@ -28,8 +31,17 @@ def _read_text(path):
 # ==========================================
 #          GPU & NPU USAGE - ROCKCHIP
 # ==========================================
+_warned = set()
+
+
+def _warn_once(key, message):
+    if key not in _warned:
+        _warned.add(key)
+        log.warning(message)
+
+
 def get_gpu_usage_rk():
-    """GPU load in percent (int). Handles the "12@300000000" format."""
+    """GPU load in percent (int). Handles the "12@300000000Hz" format."""
     for path in GPU_PATHS + sorted(glob.glob(GPU_GLOB)):
         content = _read_text(path)
         if content:
@@ -37,13 +49,16 @@ def get_gpu_usage_rk():
                 return int(content.split("@")[0].strip())
             except ValueError:
                 continue
+    _warn_once("gpu", "GPU load file not readable, reporting 0")
     return 0
 
 
 def get_npu_usage_rk():
     """Per-core NPU load in percent: list of NPU_CORES ints."""
-    content = _read_text(NPU_PATH) or ""
-    cores = [int(x) for x in re.findall(r"(\d+)\s*%", content)]
+    content = _read_text(NPU_PATH)
+    if content is None:
+        _warn_once("npu", f"{NPU_PATH} not readable (run as root), reporting 0")
+    cores = [int(x) for x in re.findall(r"(\d+)\s*%", content or "")]
     cores = cores[:NPU_CORES]
     cores += [0] * (NPU_CORES - len(cores))
     return cores
