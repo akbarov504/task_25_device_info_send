@@ -7,6 +7,8 @@ import time
 
 import psutil
 
+from storage_info import get_storage
+
 NPU_PATH = "/sys/kernel/debug/rknpu/load"  # needs root (debugfs)
 GPU_PATHS = ["/sys/class/devfreq/fb000000.gpu/load"]
 GPU_GLOB = "/sys/class/devfreq/*.gpu/load"
@@ -70,21 +72,18 @@ def get_temperature():
     return 0.0
 
 
-def get_size_mb(bytes_val):
-    return round(bytes_val / (1024 * 1024), 2)
-
-
 # ==========================================
 #             COLLECT DEVICE STATUS
 # ==========================================
 def collect_status():
-    disk = psutil.disk_usage("/")
+    storage = get_storage()
     npu = get_npu_usage_rk()
     return {
         "cpu": int(psutil.cpu_percent(interval=1)),
         "ram": int(psutil.virtual_memory().percent),
-        "diskFree": int(get_size_mb(disk.free)),
-        "diskTotal": int(get_size_mb(disk.total)),
+        "diskFree": storage["freeMB"],
+        "diskTotal": storage["totalMB"],
+        "diskUsed": storage["usedMB"],
         "temperature": get_temperature(),
         "gpu": get_gpu_usage_rk(),
         "npu": round(sum(npu) / len(npu)),  # average over all cores

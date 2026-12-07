@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
-"""Collect device health data and send it to the server every few minutes."""
+"""Collect device health data and send it to the server.
+
+The device is checked every CHECK_INTERVAL seconds. A report is sent:
+  * every HEARTBEAT_INTERVAL seconds (regular heartbeat), and
+  * immediately when something important happens: internet lost/restored,
+    camera / G-sensor / modem state changed, CPU / RAM / GPU / NPU /
+    temperature / storage / battery over the limit, or a sharp RAM / storage
+    / temperature change.
+While the internet is down the report is kept and sent as soon as it returns.
+"""
 import logging
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -9,8 +19,8 @@ from datetime import datetime, timezone
 
 import requests
 
-import g_sensor_monitor  # noqa: E402
-from device_info import get_device_model, list_cameras  # noqa: E402
+import g_sensor_monitor
+from device_info import get_device_model, list_cameras
 
 try:
     import ina3221
@@ -18,12 +28,39 @@ except ImportError:  # not available on dev machines
     ina3221 = None
 
 URL = "https://dev-gw.tracksafe365.com/services/glsstream/api/mini-pc-healths/send"
-SEND_INTERVAL = 5 * 60          # seconds between sends
-HTTP_TIMEOUT = 15               # seconds
-CMD_TIMEOUT = 10                # seconds for lsusb / mmcli
+
+HEARTBEAT_INTERVAL = 5 * 60     # regular report, seconds
+CHECK_INTERVAL = 10             # how often the device is checked, seconds
+MIN_SEND_GAP = 30               # minimum seconds between two send attempts
+HTTP_TIMEOUT = 15
+CMD_TIMEOUT = 10                # lsusb / mmcli
 AI_MODEL_VERSION = "v1.0.0"
 EXPECTED_CAMERAS = 2            # "in" and "out" cameras
 G_SENSOR_FREEZE_TIMEOUT = 7
+
+# Internet check: IPs first (no DNS needed), the gateway host last.
+INTERNET_PROBES = (("1.1.1.1", 443), ("8.8.8.8", 53), ("dev-gw.tracksafe365.com", 443))
+INTERNET_TIMEOUT = 3
+
+# --- Alert rules -----------------------------------------------------------
+# (name, limit, "high" = alert when value >= limit, "low" = when value <= limit)
+ALERT_RULES = (
+    ("cpu", 90, "high"),
+    ("ram", 90, "high"),
+    ("gpu", 95, "high"),
+    ("npu", 95, "high"),
+    ("temperature", 80, "high"),
+    ("storage_used_percent", 90, "high"),
+    ("battery", 15, "low"),
+)
+SUSTAIN_TICKS = 2               # over the limit this many checks in a row
+HYSTERESIS = 5                  # must recover this far past the limit to clear
+# Sudden change compared with the last sent report -> send immediately
+RAM_JUMP = 15                   # percentage points
+TEMP_JUMP = 10                  # degrees C
+STORAGE_DROP_MB = 2048          # free space lost, MB
+# Fields whose change (True <-> False) is reported at once
+STATE_KEYS = ("connectivityStatus", "cameraConnected", "gSensorStatus", "modemStatus")
 
 log = logging.getLogger("device_info_send")
 
@@ -71,6 +108,17 @@ def run_cmd(args):
         return None
 
 
+def check_internet():
+    """True if the internet is reachable (TCP connect, no root needed)."""
+    for host, port in INTERNET_PROBES:
+        try:
+            with socket.create_connection((host, port), timeout=INTERNET_TIMEOUT):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def are_cameras_connected(expected_count=EXPECTED_CAMERAS):
     """True when both cameras (in + out: one USB, one MIPI) are present."""
     try:
@@ -79,7 +127,7 @@ def are_cameras_connected(expected_count=EXPECTED_CAMERAS):
         log.exception("Camera detection failed")
         return False
     if len(cameras) < expected_count:
-        log.warning("Cameras: %d of %d found: %s", len(cameras), expected_count, cameras)
+        log.debug("Cameras: %d of %d found: %s", len(cameras), expected_count, cameras)
     return len(cameras) >= expected_count
 
 
@@ -129,8 +177,8 @@ def get_modem_index():
 
 def get_modem_info_mmcli():
     info = {
-        "state": False,         # data connection is up
-        "modem_state": False,   # modem is present and answers
+        "state": False,         # modem data connection is up
+        "modem_state": False,   # modem is present and usable
         "access_tech": "N/A",
         "operator_name": "N/A",
         "rssi": -110.0,
@@ -161,7 +209,7 @@ def get_modem_info_mmcli():
     if operator and operator != "--":
         info["operator_name"] = operator
 
-    # Enable signal polling once per modem, not on every loop.
+    # Enable signal polling once per modem, not on every check.
     if index not in _signal_configured:
         if run_cmd(["mmcli", "-m", index, "--signal-setup=1"]) is not None:
             _signal_configured.add(index)
@@ -185,7 +233,7 @@ def get_modem_info_mmcli():
 # ==========================================
 #                  PAYLOAD
 # ==========================================
-def build_payload(resource_module):
+def build_payload(resource_module, internet):
     modem = get_modem_info_mmcli()
     voltage, battery = get_power()
     res = collect_resources(resource_module)
@@ -193,7 +241,7 @@ def build_payload(resource_module):
     return {
         "deviceDateTime": utc_now(),
         "cameraConnected": are_cameras_connected(),
-        "connectivityStatus": modem["state"],
+        "connectivityStatus": internet,   # real internet reachability
         "modemStatus": modem["modem_state"],
         "accessTech": modem["access_tech"],
         "rssi": modem["rssi"],
@@ -253,10 +301,132 @@ def send_payload(payload):
 
 
 # ==========================================
-#                 MAIN LOOP
+#              EVENT DETECTION
 # ==========================================
-def run(stop_event=None, interval=SEND_INTERVAL, once=False, dry_run=False):
-    """Collect and send until `stop_event` is set (or once, if requested)."""
+def alert_values(p):
+    """Metric name -> current value, for the alert rules."""
+    total = p["storageMB"]
+    values = {
+        "cpu": p["cpuUsage"],
+        "ram": p["ramUsage"],
+        "gpu": p["gpuUsage"],
+        "npu": p["npuUsage"],
+        "temperature": p["temperature"],
+    }
+    if total:
+        values["storage_used_percent"] = round((total - p["storageFreeMB"]) / total * 100)
+    if p["deviceVoltage"] > 0:  # only when the INA3221 really answers
+        values["battery"] = p["batteryLevel"]
+    return values
+
+
+class Monitor:
+    def __init__(self, resource_module, heartbeat=HEARTBEAT_INTERVAL,
+                 min_gap=MIN_SEND_GAP, dry_run=False):
+        self.resource_module = resource_module
+        self.heartbeat = heartbeat
+        self.min_gap = min_gap
+        self.dry_run = dry_run
+
+        self.prev_states = None
+        self.alert_active = {}
+        self.over_count = {}
+        self.reasons = {}           # key -> text; kept until a send succeeds
+        self.last_sent = None
+        self.last_sent_at = None    # monotonic
+        self.last_attempt_at = None
+        self._offline_logged = False
+
+    # ---- detection ----
+    def _detect(self, p):
+        # 1. state changes since the previous check
+        states = {k: p[k] for k in STATE_KEYS}
+        if self.prev_states is not None:
+            for key, value in states.items():
+                if value != self.prev_states[key]:
+                    self.reasons[f"state:{key}"] = f"{key} {self.prev_states[key]} -> {value}"
+        self.prev_states = states
+
+        # 2. over-limit alerts (with hysteresis)
+        values = alert_values(p)
+        for name, limit, direction in ALERT_RULES:
+            if name not in values:
+                continue
+            value = values[name]
+            high = direction == "high"
+            breached = value >= limit if high else value <= limit
+            recovered = value < limit - HYSTERESIS if high else value > limit + HYSTERESIS
+            active = self.alert_active.get(name, False)
+
+            if breached:
+                self.over_count[name] = self.over_count.get(name, 0) + 1
+                if not active and self.over_count[name] >= SUSTAIN_TICKS:
+                    self.alert_active[name] = True
+                    self.reasons[f"alert:{name}"] = f"{name} {value} over limit {limit}"
+            else:
+                self.over_count[name] = 0
+                if active and recovered:
+                    self.alert_active[name] = False
+                    self.reasons[f"alert:{name}"] = f"{name} back to normal ({value})"
+
+        # 3. sharp change compared with the last sent report
+        last = self.last_sent
+        if last:
+            if p["ramUsage"] - last["ramUsage"] >= RAM_JUMP:
+                self.reasons["jump:ram"] = f"ram {last['ramUsage']} -> {p['ramUsage']}"
+            if p["temperature"] - last["temperature"] >= TEMP_JUMP:
+                self.reasons["jump:temp"] = f"temperature {last['temperature']} -> {p['temperature']}"
+            if last["storageFreeMB"] - p["storageFreeMB"] >= STORAGE_DROP_MB:
+                self.reasons["jump:storage"] = (
+                    f"free storage {last['storageFreeMB']} -> {p['storageFreeMB']} MB"
+                )
+
+    # ---- sending ----
+    def tick(self):
+        internet = check_internet()
+        payload = build_payload(self.resource_module, internet)
+        self._detect(payload)
+
+        now = time.monotonic()
+        if self.last_sent_at is None:
+            self.reasons.setdefault("startup", "startup")
+        elif now - self.last_sent_at >= self.heartbeat:
+            self.reasons.setdefault("heartbeat", "heartbeat")
+
+        if not self.reasons:
+            return
+
+        if not internet and not self.dry_run:
+            if not self._offline_logged:
+                log.warning("No internet, waiting to send: %s", self._reason_text())
+                self._offline_logged = True
+            return
+        self._offline_logged = False
+
+        if self.last_attempt_at is not None and now - self.last_attempt_at < self.min_gap:
+            return
+        self.last_attempt_at = now
+
+        log.info("Sending (%s)", self._reason_text())
+        log.debug("Payload: %s", payload)
+        if self.dry_run:
+            log.info("Payload: %s", payload)
+            ok = True
+        else:
+            ok = send_payload(payload)
+
+        if ok:
+            self.last_sent = payload
+            self.last_sent_at = now
+            self.reasons.clear()
+
+    def _reason_text(self):
+        return "; ".join(self.reasons.values())
+
+
+def run(stop_event=None, interval=HEARTBEAT_INTERVAL, check_interval=CHECK_INTERVAL,
+        once=False, dry_run=False):
+    """Monitor until `stop_event` is set (or send a single report if `once`)."""
     stop_event = stop_event or threading.Event()
 
     model = get_device_model()
@@ -268,19 +438,19 @@ def run(stop_event=None, interval=SEND_INTERVAL, once=False, dry_run=False):
     if resource_module is None:
         log.warning("Unsupported device model %r: CPU/GPU/NPU data will be 0", model)
 
+    monitor = Monitor(resource_module, heartbeat=interval, dry_run=dry_run)
+
     while not stop_event.is_set():
         started = time.monotonic()
         try:
-            payload = build_payload(resource_module)
-            log.info("Payload: %s", payload)
-            if not dry_run:
-                send_payload(payload)
+            monitor.tick()
         except Exception:
-            log.exception("Iteration failed")  # never let the loop die
+            log.exception("Check failed")  # never let the loop die
         if once:
+            if monitor.last_sent_at is None:
+                log.warning("Report was not sent (offline or error)")
             break
-        # Interruptible sleep: wakes immediately on shutdown.
-        stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+        stop_event.wait(max(0.0, check_interval - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":
