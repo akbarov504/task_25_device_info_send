@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Collect device health data and send it to the server every few minutes."""
 import logging
-import os
 import re
 import subprocess
-import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -12,7 +10,7 @@ from datetime import datetime, timezone
 import requests
 
 import g_sensor_monitor  # noqa: E402
-from device_info import get_device_model  # noqa: E402
+from device_info import get_device_model, list_cameras  # noqa: E402
 
 try:
     import ina3221
@@ -24,8 +22,7 @@ SEND_INTERVAL = 5 * 60          # seconds between sends
 HTTP_TIMEOUT = 15               # seconds
 CMD_TIMEOUT = 10                # seconds for lsusb / mmcli
 AI_MODEL_VERSION = "v1.0.0"
-CAMERA_USB_NAME = "Microdia Webcam Vitade AF"
-EXPECTED_CAMERAS = 2
+EXPECTED_CAMERAS = 2            # "in" and "out" cameras
 G_SENSOR_FREEZE_TIMEOUT = 7
 
 log = logging.getLogger("device_info_send")
@@ -36,11 +33,12 @@ log = logging.getLogger("device_info_send")
 # ==========================================
 def load_resource_module(model):
     """Import the resource collector matching this board, or None."""
-    model = model or ""
-    if "Rockchip RK3576" in model:
+    model = (model or "").lower()
+    # Matches "Rockchip RK3576 ...", "Firefly EXT-iCore-3576Q38 Linux", etc.
+    if "3576" in model or "rockchip" in model:
         import device_resource_rk as module
         return module
-    if "Jetson Orin Nano" in model:
+    if "jetson" in model or "orin" in model:
         import device_resource_jt as module
         return module
     return None
@@ -74,8 +72,15 @@ def run_cmd(args):
 
 
 def are_cameras_connected(expected_count=EXPECTED_CAMERAS):
-    out = run_cmd(["lsusb"])
-    return out is not None and out.count(CAMERA_USB_NAME) >= expected_count
+    """True when both cameras (in + out: one USB, one MIPI) are present."""
+    try:
+        cameras = list_cameras()
+    except Exception:
+        log.exception("Camera detection failed")
+        return False
+    if len(cameras) < expected_count:
+        log.warning("Cameras: %d of %d found: %s", len(cameras), expected_count, cameras)
+    return len(cameras) >= expected_count
 
 
 def get_g_sensor_status():
@@ -148,7 +153,7 @@ def get_modem_info_mmcli():
     info["state"] = state == "connected"  # exact match: "disconnected" != "connected"
 
     for key, value in kv.items():
-        if key.startswith("modem.generic.access-technologies") and value:
+        if key.startswith("modem.generic.access-technologies") and value not in ("", "--"):
             info["access_tech"] = value
             break
 
@@ -210,12 +215,10 @@ def build_payload(resource_module):
 
 
 def get_token():
-    """Token comes from the project's shared utils package (parent folder)."""
-    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if parent not in sys.path:
-        sys.path.append(parent)
-    from utils.token_manager import get_valid_token
-    return get_valid_token()
+    """Fetch the shared auth token from the local token service
+    (utils/token_manager.py -> http://127.0.0.1:8787/token)."""
+    from utils.token_manager import get_shared_token
+    return get_shared_token()
 
 
 def send_payload(payload):
